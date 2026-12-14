@@ -1,13 +1,17 @@
+
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 import json
 import time
 
-from fastapi import HTTPException, status
 import httpx
+from fastapi import HTTPException, status
 
 from app.config import Settings, get_settings
-from app.services.cache_service import build_translation_cache_key, cache_service
+from app.services.cache_service import (
+    build_translation_cache_key,
+    cache_service,
+)
 from app.services.language_service import (
     SupportedLanguage,
     detect_script_language,
@@ -52,8 +56,10 @@ class MyMemoryProvider(BaseTranslationProvider):
         target: SupportedLanguage,
         settings: Settings,
     ) -> TranslationResult:
+
         detected_name: str | None = None
         effective_source = source
+
         if source.is_auto_detect:
             effective_source = detect_script_language(text)
             detected_name = effective_source.name
@@ -71,52 +77,73 @@ class MyMemoryProvider(BaseTranslationProvider):
             "q": text,
             "langpair": f"{effective_source.code}|{target.code}",
         }
+
         if settings.MYMEMORY_EMAIL:
             params["de"] = settings.MYMEMORY_EMAIL
 
         try:
             client = await get_http_client()
+
             response = await client.get(
                 self.endpoint,
                 params=params,
                 timeout=float(settings.TRANSLATION_TIMEOUT_SECONDS),
             )
+
         except httpx.TimeoutException:
             raise HTTPException(
                 status_code=status.HTTP_504_GATEWAY_TIMEOUT,
                 detail="Translation provider timed out. Please try again.",
             )
+
         except httpx.HTTPError as exc:
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
                 detail=f"Could not reach translation provider: {exc}",
             )
 
-            if response.status_code != 200:
-                    provider_detail = response.text[:300]
-
-                    raise HTTPException(
-                        status_code=status.HTTP_502_BAD_GATEWAY,
-                        detail=(
-                                f"MyMemory error (HTTP {response.status_code}): "
-                                f"{provider_detail}"
-                        ),
-                 )
+        if response.status_code != 200:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=(
+                    f"MyMemory error (HTTP {response.status_code}): "
+                    f"{response.text[:300]}"
+                ),
+            )
 
         data = response.json()
         response_status = data.get("responseStatus")
-        translated = (data.get("responseData") or {}).get("translatedText", "").strip()
+
+        translated = (
+            (data.get("responseData") or {})
+            .get("translatedText", "")
+            .strip()
+        )
 
         if response_status not in (200, "200") or not translated:
             detail_msg = data.get("responseDetails") or "Translation failed."
+            normalized_detail = detail_msg.lower()
+
+            quota_exhausted = (
+                "all available free translations" in normalized_detail
+                or "next available in 24 hours" in normalized_detail
+                or "quota" in normalized_detail
+            )
+
             raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
+                status_code=(
+                    status.HTTP_429_TOO_MANY_REQUESTS
+                    if quota_exhausted
+                    else status.HTTP_502_BAD_GATEWAY
+                ),
                 detail=f"Translation provider rejected request: {detail_msg}",
             )
 
         return TranslationResult(
             translated_text=translated,
-            source_language=effective_source.name if source.is_auto_detect else source.name,
+            source_language=(
+                effective_source.name if source.is_auto_detect else source.name
+            ),
             target_language=target.name,
             detected_language=detected_name,
             provider=self.name,
@@ -133,34 +160,43 @@ class LibreTranslateProvider(BaseTranslationProvider):
         target: SupportedLanguage,
         settings: Settings,
     ) -> TranslationResult:
+
         if not settings.LIBRETRANSLATE_URL:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="LibreTranslate provider requires LIBRETRANSLATE_URL in backend/.env.",
+                detail=(
+                    "LibreTranslate provider requires LIBRETRANSLATE_URL "
+                    "in backend/.env."
+                ),
             )
 
         url = f"{settings.LIBRETRANSLATE_URL.rstrip('/')}/translate"
+
         payload: dict[str, str] = {
             "q": text,
             "source": "auto" if source.is_auto_detect else source.code,
             "target": target.code,
             "format": "text",
         }
+
         if settings.LIBRETRANSLATE_API_KEY:
             payload["api_key"] = settings.LIBRETRANSLATE_API_KEY
 
         try:
             client = await get_http_client()
+
             response = await client.post(
                 url,
                 json=payload,
                 timeout=float(settings.TRANSLATION_TIMEOUT_SECONDS),
             )
+
         except httpx.TimeoutException:
             raise HTTPException(
                 status_code=status.HTTP_504_GATEWAY_TIMEOUT,
                 detail="LibreTranslate request timed out.",
             )
+
         except httpx.HTTPError as exc:
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
@@ -170,11 +206,16 @@ class LibreTranslateProvider(BaseTranslationProvider):
         if response.status_code != 200:
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"LibreTranslate error (HTTP {response.status_code}): {response.text[:200]}",
+                detail=(
+                    f"LibreTranslate error (HTTP {response.status_code}): "
+                    f"{response.text[:200]}"
+                ),
             )
 
         data = response.json()
+
         translated = (data.get("translatedText") or "").strip()
+
         if not translated:
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
@@ -184,9 +225,13 @@ class LibreTranslateProvider(BaseTranslationProvider):
         detected_info = data.get("detectedLanguage") or {}
         detected_code = detected_info.get("language")
         detected_name = None
+
         if detected_code:
             try:
-                detected_name = resolve_language(detected_code, allow_auto=True).name
+                detected_name = resolve_language(
+                    detected_code,
+                    allow_auto=True,
+                ).name
             except HTTPException:
                 detected_name = detected_code
 
@@ -210,10 +255,14 @@ class GoogleTranslateProvider(BaseTranslationProvider):
         target: SupportedLanguage,
         settings: Settings,
     ) -> TranslationResult:
+
         if not settings.GOOGLE_TRANSLATE_API_KEY:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="Google translation provider requires GOOGLE_TRANSLATE_API_KEY in backend/.env.",
+                detail=(
+                    "Google translation provider requires "
+                    "GOOGLE_TRANSLATE_API_KEY in backend/.env."
+                ),
             )
 
         payload: dict[str, str] = {
@@ -221,22 +270,26 @@ class GoogleTranslateProvider(BaseTranslationProvider):
             "target": target.code,
             "format": "text",
         }
+
         if not source.is_auto_detect:
             payload["source"] = source.code
 
         try:
             client = await get_http_client()
+
             response = await client.post(
                 self.endpoint,
                 params={"key": settings.GOOGLE_TRANSLATE_API_KEY},
                 json=payload,
                 timeout=float(settings.TRANSLATION_TIMEOUT_SECONDS),
             )
+
         except httpx.TimeoutException:
             raise HTTPException(
                 status_code=status.HTTP_504_GATEWAY_TIMEOUT,
                 detail="Google Translate request timed out.",
             )
+
         except httpx.HTTPError as exc:
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
@@ -252,6 +305,7 @@ class GoogleTranslateProvider(BaseTranslationProvider):
         translations = (
             response.json().get("data", {}).get("translations") or []
         )
+
         if not translations:
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
@@ -262,9 +316,13 @@ class GoogleTranslateProvider(BaseTranslationProvider):
         translated = (first.get("translatedText") or "").strip()
         detected_code = first.get("detectedSourceLanguage")
         detected_name = None
+
         if detected_code:
             try:
-                detected_name = resolve_language(detected_code, allow_auto=True).name
+                detected_name = resolve_language(
+                    detected_code,
+                    allow_auto=True,
+                ).name
             except HTTPException:
                 detected_name = detected_code
 
@@ -287,6 +345,7 @@ class DeepLProvider(BaseTranslationProvider):
         target: SupportedLanguage,
         settings: Settings,
     ) -> TranslationResult:
+
         if not settings.DEEPL_API_KEY:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -297,22 +356,28 @@ class DeepLProvider(BaseTranslationProvider):
             "text": text,
             "target_lang": target.code.upper(),
         }
+
         if not source.is_auto_detect:
             payload["source_lang"] = source.code.upper()
 
         try:
             client = await get_http_client()
+
             response = await client.post(
                 settings.DEEPL_API_URL,
-                headers={"Authorization": f"DeepL-Auth-Key {settings.DEEPL_API_KEY}"},
+                headers={
+                    "Authorization": f"DeepL-Auth-Key {settings.DEEPL_API_KEY}"
+                },
                 data=payload,
                 timeout=float(settings.TRANSLATION_TIMEOUT_SECONDS),
             )
+
         except httpx.TimeoutException:
             raise HTTPException(
                 status_code=status.HTTP_504_GATEWAY_TIMEOUT,
                 detail="DeepL request timed out.",
             )
+
         except httpx.HTTPError as exc:
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
@@ -326,6 +391,7 @@ class DeepLProvider(BaseTranslationProvider):
             )
 
         translations = response.json().get("translations") or []
+
         if not translations:
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
@@ -334,11 +400,19 @@ class DeepLProvider(BaseTranslationProvider):
 
         first = translations[0]
         translated = (first.get("text") or "").strip()
-        detected_code = (first.get("detected_source_language") or "").lower()
+
+        detected_code = (
+            first.get("detected_source_language") or ""
+        ).lower()
+
         detected_name = None
+
         if detected_code:
             try:
-                detected_name = resolve_language(detected_code, allow_auto=True).name
+                detected_name = resolve_language(
+                    detected_code,
+                    allow_auto=True,
+                ).name
             except HTTPException:
                 detected_name = detected_code
 
@@ -361,6 +435,7 @@ class OpenAIProvider(BaseTranslationProvider):
         target: SupportedLanguage,
         settings: Settings,
     ) -> TranslationResult:
+
         if not settings.OPENAI_API_KEY:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -372,19 +447,23 @@ class OpenAIProvider(BaseTranslationProvider):
             if source.is_auto_detect
             else f"{source.name} ({source.code})"
         )
+
         system_prompt = (
             "You are a precise multilingual translator. "
             "Respond ONLY with valid JSON containing keys "
             '"translated_text" and "detected_language" (English language name).'
         )
+
         user_prompt = (
             f"Translate the following text from {source_desc} "
             f"to {target.name} ({target.code}):\n\n{text}"
         )
 
         url = f"{settings.OPENAI_BASE_URL.rstrip('/')}/chat/completions"
+
         try:
             client = await get_http_client()
+
             response = await client.post(
                 url,
                 headers={
@@ -402,11 +481,13 @@ class OpenAIProvider(BaseTranslationProvider):
                 },
                 timeout=float(settings.TRANSLATION_TIMEOUT_SECONDS),
             )
+
         except httpx.TimeoutException:
             raise HTTPException(
                 status_code=status.HTTP_504_GATEWAY_TIMEOUT,
                 detail="OpenAI translation request timed out.",
             )
+
         except httpx.HTTPError as exc:
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
@@ -420,7 +501,13 @@ class OpenAIProvider(BaseTranslationProvider):
             )
 
         choices = response.json().get("choices") or []
-        content = (choices[0].get("message") or {}).get("content", "") if choices else ""
+
+        content = (
+            (choices[0].get("message") or {}).get("content", "")
+            if choices
+            else ""
+        )
+
         try:
             parsed = json.loads(content)
         except json.JSONDecodeError:
@@ -431,6 +518,7 @@ class OpenAIProvider(BaseTranslationProvider):
 
         translated = (parsed.get("translated_text") or "").strip()
         detected = parsed.get("detected_language")
+
         if not translated:
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
@@ -455,10 +543,15 @@ PROVIDERS: dict[str, BaseTranslationProvider] = {
 }
 
 
-def _provider_model_version(provider_key: str, settings: Settings) -> str:
+def _provider_model_version(
+    provider_key: str,
+    settings: Settings,
+) -> str:
     if provider_key == "openai":
         return settings.OPENAI_MODEL or "openai"
+
     return "v1"
+
 
 
 async def translate_text(
@@ -468,8 +561,10 @@ async def translate_text(
     target_language: str,
     settings: Settings | None = None,
 ) -> TranslationResult:
+
     cfg = settings or get_settings()
     clean_text = (text or "").strip()
+
     if not clean_text:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -490,24 +585,34 @@ async def translate_text(
             provider_latency_ms=0.0,
         )
 
-    provider_key = (cfg.TRANSLATION_PROVIDER or "mymemory").strip().lower()
+    provider_key = (
+        cfg.TRANSLATION_PROVIDER or "mymemory"
+    ).strip().lower()
+
     provider = PROVIDERS.get(provider_key)
+
     if not provider:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=f"Unsupported TRANSLATION_PROVIDER '{provider_key}'. Configure one of: {', '.join(PROVIDERS.keys())}.",
+            detail=(
+                f"Unsupported TRANSLATION_PROVIDER '{provider_key}'. "
+                f"Configure one of: {', '.join(PROVIDERS.keys())}."
+            ),
         )
 
-    model_version = _provider_model_version(provider_key, cfg)
-    cache_key = build_translation_cache_key(
-        text=clean_text,
-        source_code=source.code,
-        target_code=target.code,
-        provider=provider_key,
-        model_version=model_version,
-    )
+    def make_cache_key(key: str) -> str:
+        return build_translation_cache_key(
+            text=clean_text,
+            source_code=source.code,
+            target_code=target.code,
+            provider=key,
+            model_version=_provider_model_version(key, cfg),
+        )
 
+    # Check primary provider cache
+    cache_key = make_cache_key(provider_key)
     cached = await cache_service.get_translation(cache_key)
+
     if cached:
         return TranslationResult(
             translated_text=cached["translated_text"],
@@ -519,15 +624,74 @@ async def translate_text(
             provider_latency_ms=0.0,
         )
 
+    # If MyMemory is primary, also check LibreTranslate cache.
+    if provider_key == "mymemory" and cfg.LIBRETRANSLATE_URL:
+        libre_cache_key = make_cache_key("libretranslate")
+        cached = await cache_service.get_translation(libre_cache_key)
+
+        if cached:
+            return TranslationResult(
+                translated_text=cached["translated_text"],
+                source_language=cached.get("source_language", source.name),
+                target_language=cached.get("target_language", target.name),
+                detected_language=cached.get("detected_language"),
+                provider=cached.get("provider", "libretranslate"),
+                cache_hit=True,
+                provider_latency_ms=0.0,
+            )
+
     started = time.perf_counter()
-    result = await provider.translate(clean_text, source, target, cfg)
-    provider_latency = round((time.perf_counter() - started) * 1000, 2)
+
+    try:
+        result = await provider.translate(
+            clean_text,
+            source,
+            target,
+            cfg,
+        )
+
+    except HTTPException as exc:
+
+        # Fallback only for MyMemory quota exhaustion.
+        error_detail = str(exc.detail).lower()
+
+        quota_exhausted = (
+            "all available free translations" in error_detail
+            or "next available in 24 hours" in error_detail
+            or "quota" in error_detail
+            or "http 429" in error_detail
+        )
+
+        if (
+            provider_key != "mymemory"
+            or not quota_exhausted
+            or not cfg.LIBRETRANSLATE_URL
+        ):
+            raise
+
+        fallback_provider = PROVIDERS["libretranslate"]
+
+        result = await fallback_provider.translate(
+            clean_text,
+            source,
+            target,
+            cfg,
+        )
+
+    provider_latency = round(
+        (time.perf_counter() - started) * 1000,
+        2,
+    )
+
     result.provider_latency_ms = provider_latency
     result.cache_hit = False
 
+    # Save under the provider that actually translated the text.
+    actual_cache_key = make_cache_key(result.provider)
+
     if result.translated_text:
         await cache_service.set_translation(
-            cache_key,
+            actual_cache_key,
             {
                 "translated_text": result.translated_text,
                 "source_language": result.source_language,
