@@ -18,3 +18,4 @@ sacrebleu>=2.4.0
 jiwer>=3.0.0
 faster-whisper
 av==12.3.0
+psycopg[binary]>=3.2.0
