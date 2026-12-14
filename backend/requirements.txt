@@ -17,3 +17,4 @@ pytest>=8.3.0
 sacrebleu>=2.4.0
 jiwer>=3.0.0
 faster-whisper
+av==12.3.0
