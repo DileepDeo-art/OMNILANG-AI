@@ -115,10 +115,17 @@ async function request(
     if (error instanceof ApiError) {
       throw error;
     }
-    throw new ApiError(
-      "Unable to reach the OMNILANG backend server. Ensure FastAPI is running.",
-      { status: 0 }
-    );
+    console.error("OMNILANG API connection error:", {
+  url: `${API_BASE_URL}${path}`,
+  error: error,
+  message: error?.message,
+  name: error?.name,
+});
+
+throw new ApiError(
+  `Backend connection failed: ${error?.message || "Unknown network error"}`,
+  { status: 0 }
+);
   } finally {
     clearTimeout(timeoutId);
     signal?.removeEventListener("abort", onExternalAbort);
