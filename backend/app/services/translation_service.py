@@ -92,11 +92,18 @@ class MyMemoryProvider(BaseTranslationProvider):
                 detail=f"Could not reach translation provider: {exc}",
             )
 
+        
         if response.status_code != 200:
+            provider_detail = response.text[:300]
+
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"Translation provider error (HTTP {response.status_code}).",
+                detail=(
+                    f"MyMemory error (HTTP {response.status_code}): "
+                    f"{provider_detail}"
+                ),
             )
+
 
         data = response.json()
         response_status = data.get("responseStatus")
