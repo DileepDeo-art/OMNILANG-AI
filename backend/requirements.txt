@@ -16,3 +16,4 @@ email-validator>=2.2.0
 pytest>=8.3.0
 sacrebleu>=2.4.0
 jiwer>=3.0.0
+faster-whisper
