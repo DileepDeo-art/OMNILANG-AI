@@ -103,11 +103,29 @@ class MyMemoryProvider(BaseTranslationProvider):
             )
 
         if response.status_code != 200:
+            response_body = response.text[:500]
+            normalized_body = response_body.lower()
+
+            quota_exhausted = (
+                response.status_code == 429
+                or "all available free translations" in normalized_body
+                or "next available in 24 hours" in normalized_body
+                or "quota" in normalized_body
+            )
+
             raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
+                status_code=(
+                    status.HTTP_429_TOO_MANY_REQUESTS
+                    if quota_exhausted
+                    else status.HTTP_502_BAD_GATEWAY
+                ),
                 detail=(
-                    f"MyMemory error (HTTP {response.status_code}): "
-                    f"{response.text[:300]}"
+                    f"MyMemory quota exhausted: {response_body}"
+                    if quota_exhausted
+                    else (
+                        f"MyMemory error (HTTP {response.status_code}): "
+                        f"{response_body}"
+                    )
                 ),
             )
 
@@ -204,30 +222,13 @@ class LibreTranslateProvider(BaseTranslationProvider):
             )
 
         
+
         if response.status_code != 200:
-            response_body = response.text[:500]
-            normalized_body = response_body.lower()
-
-            quota_exhausted = (
-                response.status_code == 429
-                or "all available free translations" in normalized_body
-                or "next available in 24 hours" in normalized_body
-                or "quota" in normalized_body
-            )
-
             raise HTTPException(
-                status_code=(
-                    status.HTTP_429_TOO_MANY_REQUESTS
-                    if quota_exhausted
-                    else status.HTTP_502_BAD_GATEWAY
-                ),
+                status_code=status.HTTP_502_BAD_GATEWAY,
                 detail=(
-                    f"MyMemory quota exhausted: {response_body}"
-                    if quota_exhausted
-                    else (
-                        f"MyMemory error (HTTP {response.status_code}): "
-                        f"{response_body}"
-                    )
+                    f"LibreTranslate error (HTTP {response.status_code}): "
+                    f"{response.text[:200]}"
                 ),
             )
 
