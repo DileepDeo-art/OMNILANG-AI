@@ -108,5 +108,9 @@ async def health():
         "stt_initialized": stt_diag["provider_initialized"],
         "tts_provider": current_settings.TTS_PROVIDER,
         "redis_cache_active": cache_service.is_enabled,
+        "memory_cache_active": cache_service.is_memory_enabled,
+        "translation_cache_backend": (
+        "redis" if cache_service.is_enabled else "memory"
+            ),
         "cache_ttl_seconds": current_settings.TRANSLATION_CACHE_TTL_SECONDS,
     }

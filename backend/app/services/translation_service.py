@@ -1,4 +1,7 @@
-
+﻿
+import threading
+import asyncio
+import argostranslate.translate
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 import json
@@ -43,6 +46,59 @@ class BaseTranslationProvider(ABC):
         settings: Settings,
     ) -> TranslationResult:
         raise NotImplementedError
+
+class ArgosProvider(BaseTranslationProvider):
+    name = "argos"
+
+    async def translate(
+        self,
+        text: str,
+        source: SupportedLanguage,
+        target: SupportedLanguage,
+        settings: Settings,
+    ) -> TranslationResult:
+
+        detected_name = None
+        effective_source = source
+
+        if source.is_auto_detect:
+            effective_source = detect_script_language(text)
+            detected_name = effective_source.name
+
+        if effective_source.code == target.code:
+            return TranslationResult(
+                translated_text=text,
+                source_language=effective_source.name,
+                target_language=target.name,
+                detected_language=detected_name,
+                provider=self.name,
+            )
+
+        try:
+            translated_text = await asyncio.to_thread(
+                argostranslate.translate.translate,
+                text,
+                effective_source.code,
+                target.code,
+            )
+
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=(
+                    f"Argos translation unavailable for "
+                    f"{effective_source.name} to {target.name}. "
+                    "Check whether the required language models are installed."
+                ),
+            ) from exc
+
+        return TranslationResult(
+            translated_text=translated_text,
+            source_language=effective_source.name,
+            target_language=target.name,
+            detected_language=detected_name,
+            provider=self.name,
+        )
 
 
 class MyMemoryProvider(BaseTranslationProvider):
@@ -555,14 +611,214 @@ class OpenAIProvider(BaseTranslationProvider):
         )
 
 
+_M2M100_MODEL_NAME = "facebook/m2m100_418M"
+
+_m2m100_tokenizer = None
+_m2m100_model = None
+_m2m100_lock = threading.Lock()
+
+
+
+def _m2m100_translate_sync(
+    text: str,
+    source_code: str,
+    target_code: str,
+) -> str:
+    global _m2m100_tokenizer, _m2m100_model
+
+    import torch
+    import re
+    from transformers import (
+        M2M100ForConditionalGeneration,
+        M2M100Tokenizer,
+    )
+
+    with _m2m100_lock:
+        if _m2m100_tokenizer is None or _m2m100_model is None:
+            _m2m100_tokenizer = M2M100Tokenizer.from_pretrained(
+                _M2M100_MODEL_NAME
+            )
+            _m2m100_model = M2M100ForConditionalGeneration.from_pretrained(
+                _M2M100_MODEL_NAME
+            )
+            _m2m100_model.eval()
+
+        tokenizer = _m2m100_tokenizer
+        model = _m2m100_model
+
+        tokenizer.src_lang = source_code
+
+        # Split text into sentences.
+        sentences = re.split(r"(?<=[.!?।])\s+", text.strip())
+
+        # Combine sentences into chunks of at most 100 tokens.
+        chunks = []
+        current_chunk = []
+
+        for sentence in sentences:
+            if not sentence.strip():
+                continue
+
+            candidate = " ".join(current_chunk + [sentence])
+
+            token_count = len(
+                tokenizer(
+                    candidate,
+                    add_special_tokens=False,
+                )["input_ids"]
+            )
+
+            if token_count <= 100:
+                current_chunk.append(sentence)
+                continue
+
+            if current_chunk:
+                chunks.append(" ".join(current_chunk))
+                current_chunk = []
+
+            # Handle exceptionally long individual sentences.
+            words = sentence.split()
+            word_group = []
+
+            for word in words:
+                candidate_words = word_group + [word]
+
+                count = len(
+                    tokenizer(
+                        " ".join(candidate_words),
+                        add_special_tokens=False,
+                    )["input_ids"]
+                )
+
+                if count > 100 and word_group:
+                    chunks.append(" ".join(word_group))
+                    word_group = [word]
+                else:
+                    word_group = candidate_words
+
+            if word_group:
+                current_chunk = [" ".join(word_group)]
+
+        if current_chunk:
+            chunks.append(" ".join(current_chunk))
+            print(
+            "[M2M100 DEBUG] input_chars:",
+            len(text),
+            "chunk_count:",
+            len(chunks),
+            "chunk_tokens:",
+            [
+                len(tokenizer(chunk, add_special_tokens=False)["input_ids"])
+                for chunk in chunks
+            ],
+        )
+
+        translated_chunks = []
+
+        # Translate each chunk separately.
+        for chunk in chunks:
+            encoded = tokenizer(
+                chunk,
+                return_tensors="pt",
+                truncation=True,
+                max_length=512,
+            )
+
+            with torch.inference_mode():
+                generated = model.generate(
+                    **encoded,
+                    forced_bos_token_id=tokenizer.get_lang_id(
+                        target_code
+                    ),
+                    max_new_tokens=512,
+                    num_beams=4,
+                )
+                print(
+                    "[M2M100 DEBUG] generated_tokens:",
+                    generated.shape[1],
+                    "last_token:",
+                    generated[0, -1].item(),
+                    "eos_token:",
+                    tokenizer.eos_token_id,
+                )
+
+            translated_chunk = tokenizer.batch_decode(
+                generated,
+                skip_special_tokens=True,
+            )[0].strip()
+
+            if translated_chunk:
+                translated_chunks.append(translated_chunk)
+
+        return "\n".join(translated_chunks)
+
+
+class M2M100Provider(BaseTranslationProvider):
+    name = "m2m100"
+
+    async def translate(
+        self,
+        text: str,
+        source: SupportedLanguage,
+        target: SupportedLanguage,
+        settings: Settings,
+    ) -> TranslationResult:
+
+        effective_source = source
+        detected_name = None
+
+        if source.is_auto_detect:
+            effective_source = detect_script_language(text)
+            detected_name = effective_source.name
+
+        if effective_source.code == target.code:
+            return TranslationResult(
+                translated_text=text,
+                source_language=effective_source.name,
+                target_language=target.name,
+                detected_language=detected_name,
+                provider=self.name,
+            )
+
+        try:
+            translated_text = await asyncio.to_thread(
+                _m2m100_translate_sync,
+                text,
+                effective_source.code,
+                target.code,
+            )
+
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="M2M100 translation failed. Check model availability and server resources.",
+            ) from exc
+
+        if not translated_text:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="M2M100 returned an empty translation.",
+            )
+
+        return TranslationResult(
+            translated_text=translated_text,
+            source_language=effective_source.name,
+            target_language=target.name,
+            detected_language=detected_name,
+            provider=self.name,
+        )
+
+
+
 PROVIDERS: dict[str, BaseTranslationProvider] = {
     "mymemory": MyMemoryProvider(),
     "libretranslate": LibreTranslateProvider(),
     "google": GoogleTranslateProvider(),
     "deepl": DeepLProvider(),
     "openai": OpenAIProvider(),
+    "argos": ArgosProvider(),
+    "m2m100": M2M100Provider(),
 }
-
 
 def _provider_model_version(
     provider_key: str,
@@ -570,6 +826,8 @@ def _provider_model_version(
 ) -> str:
     if provider_key == "openai":
         return settings.OPENAI_MODEL or "openai"
+    if provider_key == "m2m100":
+        return _M2M100_MODEL_NAME
 
     return "v1"
 
@@ -724,3 +982,4 @@ async def translate_text(
         )
 
     return result
+

@@ -1,3 +1,4 @@
+from pathlib import Path
 import base64
 from dataclasses import dataclass
 from io import BytesIO
@@ -61,65 +62,32 @@ def _run_pytesseract_sync(
     image: Image.Image, ocr_lang: str, tesseract_cmd: str
 ) -> tuple[str, float | None]:
     pytesseract.pytesseract.tesseract_cmd = tesseract_cmd
+
+    tessdata_dir = Path(__file__).resolve().parents[2] / "tessdata"
+    tessdata_config = f"--tessdata-dir {tessdata_dir}"
+
     data = pytesseract.image_to_data(
-        image, lang=ocr_lang, output_type=pytesseract.Output.DICT
+        image,
+        lang=ocr_lang,
+        config=tessdata_config,
+        output_type=pytesseract.Output.DICT,
     )
+
     confidences = [
         float(c)
         for c in data.get("conf", [])
         if isinstance(c, (int, float, str)) and str(c) != "-1"
     ]
+
     avg_conf = round(sum(confidences) / len(confidences), 1) if confidences else None
-    text = pytesseract.image_to_string(image, lang=ocr_lang).strip()
-    return text, avg_conf
 
-
-async def _run_ocrspace(
-    raw_bytes: bytes,
-    filename: str,
-    content_type: str,
-    settings: Settings,
-) -> tuple[str, float | None]:
-    try:
-        client = await get_http_client()
-        response = await client.post(
-            "https://api.ocr.space/parse/image",
-            headers={"apikey": settings.OCR_SPACE_API_KEY},
-            files={"file": (filename or "snapshot.jpg", raw_bytes, content_type)},
-            data={"OCREngine": "2", "scale": "true"},
-            timeout=float(settings.TRANSLATION_TIMEOUT_SECONDS),
-        )
-    except httpx.TimeoutException:
-        raise HTTPException(
-            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
-            detail="OCR service timed out.",
-        )
-    except httpx.HTTPError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Could not reach OCR.space API: {exc}",
-        )
-
-    if response.status_code != 200:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"OCR.space returned HTTP {response.status_code}.",
-        )
-
-    payload = response.json()
-    if payload.get("IsErroredOnProcessing"):
-        err = payload.get("ErrorMessage") or "OCR processing failed."
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=str(err),
-        )
-
-    parsed_results = payload.get("ParsedResults") or []
-    text = "\n".join(
-        (item.get("ParsedText") or "").strip() for item in parsed_results
+    text = pytesseract.image_to_string(
+        image,
+        lang=ocr_lang,
+        config=tessdata_config,
     ).strip()
-    return text, None
 
+    return text, avg_conf
 
 async def _run_openai_vision_ocr(
     image: Image.Image, language_name: str, settings: Settings

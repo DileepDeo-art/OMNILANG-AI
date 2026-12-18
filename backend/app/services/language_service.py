@@ -1,5 +1,10 @@
+
 from dataclasses import dataclass
+
 from fastapi import HTTPException, status
+from langdetect import DetectorFactory, detect, LangDetectException
+
+DetectorFactory.seed = 0
 
 
 @dataclass(frozen=True)
@@ -39,6 +44,7 @@ SUPPORTED_LANGUAGES: list[SupportedLanguage] = [
 ]
 
 _BY_KEY: dict[str, SupportedLanguage] = {}
+
 for _lang in SUPPORTED_LANGUAGES:
     _BY_KEY[_lang.code.lower()] = _lang
     _BY_KEY[_lang.name.lower()] = _lang
@@ -49,32 +55,43 @@ def resolve_language(
 ) -> SupportedLanguage:
     normalized = (value or "").strip().lower()
     lang = _BY_KEY.get(normalized)
+
     if not lang:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Unsupported language: '{value}'. Call GET /api/languages for supported options.",
         )
+
     if lang.is_auto_detect and not allow_auto:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Target language cannot be 'auto'. Select a concrete target language.",
         )
+
     return lang
 
 
 def list_languages(*, include_auto: bool = True) -> list[SupportedLanguage]:
     if include_auto:
         return list(SUPPORTED_LANGUAGES)
+
     return [lang for lang in SUPPORTED_LANGUAGES if not lang.is_auto_detect]
 
 
 def detect_script_language(text: str) -> SupportedLanguage:
     """
-    Lightweight Unicode script detector used as a fallback when a translation
-    provider requires an explicit source language code for 'auto' requests.
+    Detect supported languages using Unicode scripts first,
+    then langdetect for Latin-script languages.
     """
+
+    text = (text or "").strip()
+
+    if not text:
+        return _BY_KEY["en"]
+
     for ch in text:
         code = ord(ch)
+
         if 0x0900 <= code <= 0x097F:
             return _BY_KEY["hi"]
         if 0x3040 <= code <= 0x30FF:
@@ -87,4 +104,14 @@ def detect_script_language(text: str) -> SupportedLanguage:
             return _BY_KEY["ar"]
         if 0x0400 <= code <= 0x04FF:
             return _BY_KEY["ru"]
+
+    try:
+        detected_code = detect(text)
+
+        if detected_code in _BY_KEY:
+            return _BY_KEY[detected_code]
+
+    except LangDetectException:
+        pass
+
     return _BY_KEY["en"]
