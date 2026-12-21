@@ -38,3 +38,5 @@ services:
         value: auto
       - key: CORS_ORIGINS
         value: https://omnilang-ai.vercel.app
+      - key: ARGOS_PACKAGES_DIR
+        value: .argos_models
