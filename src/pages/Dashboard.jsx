@@ -39,6 +39,7 @@ import LiveConversationPanel from "../components/voice/LiveConversationPanel";
 import ModelEvaluationPage from "../components/evaluation/ModelEvaluationPage";
 import {
   authApi,
+  documentsApi,
   glossaryApi,
   historyApi,
   languagesApi,
@@ -388,7 +389,12 @@ export default function Dashboard() {
           setHistoryMeta((prev) => ({ ...prev, total: prev.total + 1 }));
         }
       } catch (err) {
-        if (err?.name === "AbortError") return;
+        if (err?.name === "AbortError") {
+          if (previewAbortRef.current === controller) {
+            setTranslationState((prev) => ({ ...prev, loading: false }));
+          }
+          return;
+        }
         setTranslationState((prev) => ({
           ...prev,
           loading: false,
@@ -1606,7 +1612,44 @@ function UploadPage({ type, sourceLanguage, targetLanguage, onSaveHistory }) {
     setError("");
     setOcrResult({ extractedText: "", translatedText: "", provider: "" });
 
-    if (!selectedFile || !isImage) return;
+    if (!selectedFile) return;
+
+    if (!isImage) {
+      setProcessing(true);
+      try {
+        const res = await documentsApi.translate(selectedFile, {
+          sourceLanguage:
+            sourceLanguage === "Auto Detect" ? "auto" : sourceLanguage,
+          targetLanguage,
+          saveToHistory: true,
+        });
+
+        setOcrResult({
+          extractedText: res.extracted_text || "",
+          translatedText: res.translated_text || "",
+          provider: `${res.file_type?.toUpperCase() || "DOC"} · ${res.paragraph_count || 1} paragraphs · ${res.provider}`,
+        });
+
+        if (res.history_id) {
+          onSaveHistory?.({
+            id: res.history_id,
+            source_language: res.source_language,
+            target_language: res.target_language,
+            detected_language: res.detected_language,
+            source_text: res.extracted_text,
+            translated_text: res.translated_text,
+            provider: res.provider,
+            source_type: "document",
+            created_at: new Date().toISOString(),
+          });
+        }
+      } catch (err) {
+        setError(err?.message || "Failed to process and translate document.");
+      } finally {
+        setProcessing(false);
+      }
+      return;
+    }
 
     setProcessing(true);
     try {
@@ -1685,7 +1728,7 @@ function UploadPage({ type, sourceLanguage, targetLanguage, onSaveHistory }) {
         description={
           isImage
             ? "Upload an image to extract text via OCR and translate it through the backend."
-            : "Prepare a document for future multilingual processing."
+            : "Upload a PDF, DOCX, or TXT document to extract paragraphs and translate them with Argos Translate."
         }
         icon={isImage ? <ImageIcon /> : <FileText />}
       />
@@ -1693,7 +1736,7 @@ function UploadPage({ type, sourceLanguage, targetLanguage, onSaveHistory }) {
       <label className="upload-zone">
         <input
           type="file"
-          accept={isImage ? "image/*" : ".pdf,.doc,.docx,.txt"}
+          accept={isImage ? "image/*" : ".pdf,.docx,.txt"}
           hidden
           onChange={(e) => handleFileChange(e.target.files?.[0] || null)}
         />
@@ -1716,10 +1759,10 @@ function UploadPage({ type, sourceLanguage, targetLanguage, onSaveHistory }) {
             : file
               ? isImage
                 ? "Image processed."
-                : "File selected. Document parsing is planned for a future backend release."
+                : "Document processed and translated."
               : isImage
                 ? "Choose an image from your device (PNG, JPG, WEBP)."
-                : "Choose a PDF, DOCX or TXT file."}
+                : "Choose a PDF, DOCX, or TXT file."}
         </p>
 
         <span className="upload-browse">
@@ -1762,11 +1805,11 @@ function UploadPage({ type, sourceLanguage, targetLanguage, onSaveHistory }) {
           <Sparkles size={17} />
 
           <div>
-            <strong>Document parsing is not enabled yet</strong>
+            <strong>PDF, DOCX &amp; TXT document engine active</strong>
 
             <p>
-              Image OCR and translation are live. Multi-page PDF/DOCX extraction
-              will be added next.
+              Preserves paragraph structure and translates full documents through
+              Argos Translate ({targetLanguage}).
             </p>
           </div>
         </div>

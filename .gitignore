@@ -27,9 +27,18 @@ dist-ssr
 .env
 .env.*
 !.env.example
+backend/.env
+backend/.env.*
+!backend/.env.example
+
+# Local ML/OCR models & caches
+backend/.argos_models/
+backend/models/
 
 # Backend Python
 backend/.venv/
+backend/.venv311/
+backend/venv/
 backend/__pycache__/
 **/__pycache__/
 *.pyc

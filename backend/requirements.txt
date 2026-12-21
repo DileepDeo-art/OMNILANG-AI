@@ -16,8 +16,10 @@ email-validator>=2.2.0
 pytest>=8.3.0
 sacrebleu>=2.4.0
 jiwer>=3.0.0
-faster-whisper
+faster-whisper>=1.1.0
 av==12.3.0
 psycopg[binary]>=3.2.0
 argostranslate>=1.11.0
 langdetect==1.0.9
+pypdf>=5.1.0
+python-docx>=1.1.2

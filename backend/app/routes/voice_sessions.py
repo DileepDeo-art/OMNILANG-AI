@@ -300,6 +300,16 @@ def _authenticate_websocket_token(
     return user
 
 
+def _coerce_duration(value) -> int | None:
+    if value is None:
+        return None
+    try:
+        parsed = int(value)
+        return max(0, min(parsed, 86400))
+    except (TypeError, ValueError):
+        return None
+
+
 @router.websocket("/ws/voice/{session_id}")
 async def voice_conversation_ws(
     websocket: WebSocket,
@@ -362,7 +372,7 @@ async def voice_conversation_ws(
                     session_id=session.id,
                     user_id=user.id,
                     status_value="paused",
-                    duration_seconds=message.get("duration_seconds"),
+                    duration_seconds=_coerce_duration(message.get("duration_seconds")),
                 )
                 await websocket.send_json(
                     {"type": "session_status", "status": "paused"}
@@ -388,7 +398,7 @@ async def voice_conversation_ws(
                     session_id=session.id,
                     user_id=user.id,
                     status_value="ended",
-                    duration_seconds=message.get("duration_seconds"),
+                    duration_seconds=_coerce_duration(message.get("duration_seconds")),
                 )
                 await websocket.send_json(
                     {"type": "session_ended", "session_id": session.id}

@@ -157,6 +157,41 @@ export const languagesApi = {
       auth: false,
       signal,
     }),
+  models: (signal) =>
+    request("/api/languages/models", {
+      auth: false,
+      signal,
+    }),
+};
+
+export const documentsApi = {
+  extract: (file, signal) => {
+    const formData = new FormData();
+    formData.append("file", file);
+    return request("/api/documents/extract", {
+      method: "POST",
+      body: formData,
+      signal,
+      timeoutMs: 45000,
+    });
+  },
+  translate: (
+    file,
+    { sourceLanguage = "auto", targetLanguage = "Hindi", saveToHistory = true } = {},
+    signal
+  ) => {
+    const formData = new FormData();
+    formData.append("file", file);
+    formData.append("source_language", sourceLanguage);
+    formData.append("target_language", targetLanguage);
+    formData.append("save_to_history", String(saveToHistory));
+    return request("/api/documents/translate", {
+      method: "POST",
+      body: formData,
+      signal,
+      timeoutMs: 60000,
+    });
+  },
 };
 
 export const translationApi = {

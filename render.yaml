@@ -1,0 +1,40 @@
+services:
+  - type: web
+    name: omnilang-ai-backend
+    runtime: python
+    rootDir: backend
+    buildCommand: >-
+      pip install --upgrade pip &&
+      pip install -r requirements.txt &&
+      python scripts/install_argos_models.py --pairs en-hi,hi-en
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.8
+      - key: ENVIRONMENT
+        value: production
+      - key: DEBUG
+        value: "false"
+      - key: TRANSLATION_PROVIDER
+        value: argos
+      - key: ARGOS_PACKAGES_DIR
+        value: .argos_models
+      - key: ARGOS_CHUNK_TYPE
+        value: ARGOSTRANSLATE
+      - key: ARGOS_MAX_LOADED_MODELS
+        value: "2"
+      - key: TRANSLATION_MEMORY_CACHE_MAX_ENTRIES
+        value: "500"
+      - key: STT_PROVIDER
+        value: faster_whisper
+      - key: STT_MODEL_SIZE
+        value: tiny
+      - key: VOICE_TIMEOUT_SECONDS
+        value: "45"
+      - key: TTS_PROVIDER
+        value: edge
+      - key: OCR_PROVIDER
+        value: auto
+      - key: CORS_ORIGINS
+        value: https://omnilang-ai.vercel.app

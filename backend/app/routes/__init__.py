@@ -1,4 +1,5 @@
 from app.routes.auth import router as auth_router
+from app.routes.documents import router as documents_router
 from app.routes.evaluation import router as evaluation_router
 from app.routes.glossary import router as glossary_router
 from app.routes.health import router as health_router
@@ -12,6 +13,7 @@ from app.routes.voice_sessions import router as voice_sessions_router
 
 __all__ = [
     "auth_router",
+    "documents_router",
     "evaluation_router",
     "user_router",
     "languages_router",

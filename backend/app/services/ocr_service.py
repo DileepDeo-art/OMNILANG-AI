@@ -1,13 +1,13 @@
-from pathlib import Path
 import base64
 from dataclasses import dataclass
 from io import BytesIO
+from pathlib import Path
 import shutil
 
 from fastapi import HTTPException, UploadFile, status
 from fastapi.concurrency import run_in_threadpool
 import httpx
-from PIL import Image, UnidentifiedImageError
+from PIL import Image, ImageOps, UnidentifiedImageError
 import pytesseract
 
 from app.config import Settings, get_settings
@@ -41,34 +41,76 @@ def _validate_and_decode_image(
         img = Image.open(BytesIO(raw_bytes))
         img.verify()
         img = Image.open(BytesIO(raw_bytes))
+        img = ImageOps.exif_transpose(img)
         width, height = img.size
         if width <= 0 or height <= 0:
             raise ValueError("Empty image dimensions")
         return img.convert("RGB"), width, height
-    except (UnidentifiedImageError, OSError, ValueError):
+    except (UnidentifiedImageError, OSError, ValueError) as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Uploaded file is not a valid or supported image.",
+        ) from exc
+
+
+def _preprocess_for_ocr(image: Image.Image) -> Image.Image:
+    gray = ImageOps.grayscale(image)
+    enhanced = ImageOps.autocontrast(gray)
+    width, height = enhanced.size
+    if width < 600:
+        scale = min(2.0, 600 / max(1, width))
+        enhanced = enhanced.resize(
+            (int(width * scale), int(height * scale)),
+            Image.Resampling.BICUBIC,
         )
+    return enhanced
 
 
 def _find_tesseract_binary(settings: Settings) -> str | None:
-    if settings.TESSERACT_CMD:
+    if settings.TESSERACT_CMD and Path(settings.TESSERACT_CMD).exists():
         return settings.TESSERACT_CMD
+    if settings.TESSERACT_CMD:
+        found_custom = shutil.which(settings.TESSERACT_CMD)
+        if found_custom:
+            return found_custom
     return shutil.which("tesseract")
+
+
+def _resolve_tessdata_args(ocr_lang: str) -> tuple[str, str]:
+    tessdata_dir = Path(__file__).resolve().parents[2] / "tessdata"
+    if not tessdata_dir.is_dir():
+        return ocr_lang, ""
+
+    available = {
+        p.stem.lower()
+        for p in tessdata_dir.glob("*.traineddata")
+        if p.is_file()
+    }
+    config_flag = f'--tessdata-dir "{tessdata_dir.as_posix()}"'
+
+    if ocr_lang == "auto" and {"eng", "hin"}.issubset(available):
+        return "eng+hin", config_flag
+
+    requested_codes = [part.strip().lower() for part in ocr_lang.split("+") if part.strip()]
+    if requested_codes and all(code in available for code in requested_codes):
+        return "+".join(requested_codes), config_flag
+
+    # Requested language traineddata isn't in bundled tessdata -> fallback to system or bundled eng
+    if "eng" in available:
+        return "eng", config_flag
+    return ocr_lang, ""
 
 
 def _run_pytesseract_sync(
     image: Image.Image, ocr_lang: str, tesseract_cmd: str
 ) -> tuple[str, float | None]:
     pytesseract.pytesseract.tesseract_cmd = tesseract_cmd
-
-    tessdata_dir = Path(__file__).resolve().parents[2] / "tessdata"
-    tessdata_config = f"--tessdata-dir {tessdata_dir}"
+    lang_arg, tessdata_config = _resolve_tessdata_args(ocr_lang)
+    prepared = _preprocess_for_ocr(image)
 
     data = pytesseract.image_to_data(
-        image,
-        lang=ocr_lang,
+        prepared,
+        lang=lang_arg,
         config=tessdata_config,
         output_type=pytesseract.Output.DICT,
     )
@@ -78,16 +120,54 @@ def _run_pytesseract_sync(
         for c in data.get("conf", [])
         if isinstance(c, (int, float, str)) and str(c) != "-1"
     ]
-
     avg_conf = round(sum(confidences) / len(confidences), 1) if confidences else None
 
     text = pytesseract.image_to_string(
-        image,
-        lang=ocr_lang,
+        prepared,
+        lang=lang_arg,
         config=tessdata_config,
     ).strip()
 
     return text, avg_conf
+
+
+async def _run_ocrspace(
+    raw_bytes: bytes,
+    filename: str,
+    content_type: str,
+    ocr_lang: str,
+    settings: Settings,
+) -> tuple[str, float | None]:
+    try:
+        client = await get_http_client()
+        response = await client.post(
+            "https://api.ocr.space/parse/image",
+            headers={"apikey": settings.OCR_SPACE_API_KEY},
+            files={"file": (filename, raw_bytes, content_type)},
+            data={"language": ocr_lang if ocr_lang != "auto" else "eng"},
+            timeout=float(settings.TRANSLATION_TIMEOUT_SECONDS),
+        )
+    except httpx.TimeoutException as exc:
+        raise HTTPException(
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            detail="OCR.Space request timed out.",
+        ) from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Could not reach OCR.Space API: {exc}",
+        ) from exc
+
+    if response.status_code != 200:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"OCR.Space error (HTTP {response.status_code}).",
+        )
+
+    parsed_results = response.json().get("ParsedResults") or []
+    text = (parsed_results[0].get("ParsedText") or "").strip() if parsed_results else ""
+    return text, None
+
 
 async def _run_openai_vision_ocr(
     image: Image.Image, language_name: str, settings: Settings
@@ -136,16 +216,16 @@ async def _run_openai_vision_ocr(
             },
             timeout=float(settings.TRANSLATION_TIMEOUT_SECONDS),
         )
-    except httpx.TimeoutException:
+    except httpx.TimeoutException as exc:
         raise HTTPException(
             status_code=status.HTTP_504_GATEWAY_TIMEOUT,
             detail="OpenAI Vision OCR timed out.",
-        )
+        ) from exc
     except httpx.HTTPError as exc:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail=f"Could not reach OpenAI Vision API: {exc}",
-        )
+        ) from exc
 
     if response.status_code != 200:
         raise HTTPException(
@@ -196,13 +276,14 @@ async def extract_text_from_upload(
 
     provider = (cfg.OCR_PROVIDER or "auto").strip().lower()
     tesseract_bin = _find_tesseract_binary(cfg)
+    ocr_lang_code = "auto" if resolved_lang.is_auto_detect else (resolved_lang.ocr_code or "eng")
 
     if provider in ("auto", "tesseract") and tesseract_bin:
         try:
             text, confidence = await run_in_threadpool(
                 _run_pytesseract_sync,
                 image,
-                resolved_lang.ocr_code or "eng",
+                ocr_lang_code,
                 tesseract_bin,
             )
             return OcrResult(
@@ -217,11 +298,15 @@ async def extract_text_from_upload(
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
                 detail=f"Tesseract OCR error: {exc}",
-            )
+            ) from exc
 
     if provider in ("auto", "ocrspace") and cfg.OCR_SPACE_API_KEY:
         text, confidence = await _run_ocrspace(
-            raw_bytes, file.filename or "image.jpg", content_type, cfg
+            raw_bytes,
+            file.filename or "image.jpg",
+            content_type,
+            ocr_lang_code,
+            cfg,
         )
         return OcrResult(
             extracted_text=text,

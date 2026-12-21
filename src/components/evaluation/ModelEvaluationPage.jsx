@@ -375,8 +375,8 @@ export default function ModelEvaluationPage({ languages = languageOptions }) {
         <div className="eval-header-actions">
           <span className="preview-chip">
             <Activity size={13} />
-            {(readiness.translation_provider || "mymemory").toUpperCase()} ·{" "}
-            {(readiness.stt_provider || "openai").toUpperCase()}
+            {(readiness.translation_provider || "argos").toUpperCase()} ·{" "}
+            {(readiness.stt_provider || "faster_whisper").toUpperCase()}
           </span>
           <button
             type="button"

@@ -3,6 +3,7 @@ import asyncio
 from dataclasses import dataclass
 import importlib.util
 import logging
+import os
 from pathlib import Path
 import re
 import tempfile
@@ -35,6 +36,17 @@ ALLOWED_AUDIO_MIME_TYPES = {
     "audio/flac": ".flac",
 }
 
+EXT_TO_AUDIO_MIME = {
+    ".webm": "audio/webm",
+    ".ogg": "audio/ogg",
+    ".wav": "audio/wav",
+    ".mp3": "audio/mpeg",
+    ".mp4": "audio/mp4",
+    ".m4a": "audio/m4a",
+    ".aac": "audio/aac",
+    ".flac": "audio/flac",
+}
+
 
 @dataclass
 class SttResult:
@@ -60,8 +72,13 @@ def validate_audio_payload(
     raw_bytes: bytes,
     content_type: str | None,
     settings: Settings,
+    filename: str | None = None,
 ) -> tuple[str, str]:
     base_mime = normalize_audio_mime(content_type)
+    if base_mime in ("", "application/octet-stream") and filename:
+        inferred = EXT_TO_AUDIO_MIME.get(Path(filename).suffix.lower(), "")
+        if inferred:
+            base_mime = inferred
 
     if base_mime not in ALLOWED_AUDIO_MIME_TYPES:
         raise HTTPException(
@@ -223,6 +240,14 @@ def _create_temp_audio_path(ext: str, settings: Settings) -> Path:
     )
 
     base_dir.mkdir(parents=True, exist_ok=True)
+    # Remove orphaned stt_* temp files older than 1 hour cleanly
+    cutoff = time.time() - 3600
+    try:
+        for old_file in base_dir.glob("stt_*"):
+            if old_file.is_file() and old_file.stat().st_mtime < cutoff:
+                old_file.unlink(missing_ok=True)
+    except OSError:
+        pass
     return base_dir / f"stt_{uuid4().hex}{ext}"
 
 
@@ -246,17 +271,20 @@ def _get_faster_whisper_model(settings: Settings):
         try:
             from faster_whisper import WhisperModel
 
+            cpu_threads = min(4, max(1, os.cpu_count() or 2))
             logger.info(
-                "Loading Faster-Whisper model: size=%s device=%s compute=%s",
+                "Loading Faster-Whisper model: size=%s device=%s compute=%s threads=%d",
                 settings.STT_MODEL_SIZE,
                 settings.STT_DEVICE,
                 settings.STT_COMPUTE_TYPE,
+                cpu_threads,
             )
 
             model = WhisperModel(
                 settings.STT_MODEL_SIZE,
                 device=settings.STT_DEVICE,
                 compute_type=settings.STT_COMPUTE_TYPE,
+                cpu_threads=cpu_threads,
             )
 
             _faster_whisper_model = model
@@ -278,50 +306,87 @@ def _get_faster_whisper_model(settings: Settings):
             ) from exc
 
 
+def _transcode_to_wav_sync(input_path: str, output_wav_path: str) -> None:
+    import av
+
+    resampler = av.AudioResampler(format="s16", layout="mono", rate=16000)
+    with av.open(input_path) as in_container:
+        audio_streams = [s for s in in_container.streams if s.type == "audio"]
+        if not audio_streams:
+            raise ValueError("Uploaded file contains no audio stream.")
+        with av.open(output_wav_path, mode="w") as out_container:
+            out_stream = out_container.add_stream("pcm_s16le", rate=16000, layout="mono")
+            for frame in in_container.decode(audio_streams[0]):
+                for resampled in resampler.resample(frame):
+                    for packet in out_stream.encode(resampled):
+                        out_container.mux(packet)
+            for packet in out_stream.encode(None):
+                out_container.mux(packet)
+
+
+def _transcribe_with_vad_fallback(
+    model, audio_path: str, language_code: str | None, settings: Settings
+) -> tuple[str, str | None, float | None]:
+    for use_vad in (True, False):
+        try:
+            segments, info = model.transcribe(
+                audio_path,
+                language=language_code,
+                beam_size=settings.STT_BEAM_SIZE,
+                vad_filter=use_vad,
+            )
+            transcript_parts = [
+                segment.text.strip()
+                for segment in segments
+                if segment.text and segment.text.strip()
+            ]
+            text = " ".join(transcript_parts).strip()
+            if text or not use_vad:
+                return (
+                    text,
+                    info.language,
+                    float(info.duration) if info.duration is not None else None,
+                )
+        except Exception as exc:
+            if not use_vad:
+                raise exc
+            logger.debug("VAD pass failed (%s); retrying without VAD.", exc)
+    return "", None, None
+
+
 def _run_faster_whisper(
     audio_path: str,
     language_code: str | None,
     settings: Settings,
 ) -> tuple[str, str | None, float | None]:
-
     model = _get_faster_whisper_model(settings)
 
     try:
-        segments, info = model.transcribe(
-            audio_path,
-            language=language_code,
-            beam_size=settings.STT_BEAM_SIZE,
-            vad_filter=True,
-        )
-
-        # Consume the generator inside the worker thread.
-        transcript_parts = [
-            segment.text.strip()
-            for segment in segments
-            if segment.text.strip()
-        ]
-
-        text = " ".join(transcript_parts).strip()
-
-        detected_language = info.language
-        duration = info.duration
-
-        return (
-            text,
-            detected_language,
-            float(duration) if duration is not None else None,
-        )
-
-    except Exception as exc:
-        logger.exception("Faster-Whisper transcription failed.")
-
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail=(
-                "Faster-Whisper could not process this audio. "
-                "Try another recording."
-            ),
-        ) from exc
+        return _transcribe_with_vad_fallback(model, audio_path, language_code, settings)
+    except Exception as first_exc:
+        # Attempt clean PyAV transcode to 16kHz PCM WAV (fixes headerless browser WebM/MP4 edge cases)
+        wav_path = str(Path(audio_path).with_suffix(".converted.wav"))
+        try:
+            _transcode_to_wav_sync(audio_path, wav_path)
+            return _transcribe_with_vad_fallback(model, wav_path, language_code, settings)
+        except Exception as second_exc:
+            logger.warning(
+                "Faster-Whisper could not process audio (direct=%s, wav=%s)",
+                first_exc,
+                second_exc,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=(
+                    "Audio file could not be decoded for speech recognition. "
+                    "Please record clearly or upload a valid WebM, WAV, MP3, OGG, or M4A file."
+                ),
+            ) from second_exc
+        finally:
+            try:
+                Path(wav_path).unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 async def _transcribe_faster_whisper(
@@ -500,7 +565,10 @@ async def _transcribe_whisper_compatible(
     if not is_stt_configured(settings):
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Speech-to-Text provider is not configured.",
+            detail=(
+                "Speech-to-Text provider is not configured. "
+                "Set STT_API_KEY (or OPENAI_API_KEY), or point STT_BASE_URL to a local Whisper server in backend/.env."
+            ),
         )
 
     url = f"{base_url.rstrip('/')}/audio/transcriptions"
@@ -673,6 +741,7 @@ async def transcribe_audio_bytes(
         raw_bytes,
         content_type,
         cfg,
+        filename=filename,
     )
 
     safe_filename = filename or f"recording{ext}"

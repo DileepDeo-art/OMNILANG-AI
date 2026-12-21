@@ -1,7 +1,8 @@
-
+from collections import OrderedDict
 import hashlib
 import json
 import logging
+import threading
 import time
 from typing import Any
 
@@ -13,7 +14,9 @@ logger = logging.getLogger("omnilang.cache")
 
 
 def normalize_cache_text(text: str) -> str:
-    return " ".join((text or "").strip().split())
+    # Preserve line boundaries while collapsing extra inline spaces so multiline formatting isn't merged
+    lines = [" ".join(line.split()) for line in (text or "").strip().splitlines()]
+    return "\n".join(lines).strip()
 
 
 def build_translation_cache_key(
@@ -36,7 +39,10 @@ class TranslationCacheService:
     def __init__(self) -> None:
         self._client: Any = None
         self._enabled: bool = False
-        self._memory_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._lock = threading.Lock()
+        self._memory_cache: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
+        self._hits: int = 0
+        self._misses: int = 0
 
     @property
     def is_enabled(self) -> bool:
@@ -45,7 +51,7 @@ class TranslationCacheService:
 
     @property
     def is_memory_enabled(self) -> bool:
-        """In-memory fallback is always available."""
+        """Bounded LRU in-memory fallback is always available."""
         return True
 
     async def init(self, settings: Settings | None = None) -> None:
@@ -54,7 +60,7 @@ class TranslationCacheService:
         if not cfg.REDIS_URL:
             self._client = None
             self._enabled = False
-            logger.info("Redis URL not configured; using in-memory translation cache.")
+            logger.info("Redis URL not configured; using bounded in-memory translation cache.")
             return
 
         try:
@@ -71,7 +77,7 @@ class TranslationCacheService:
             logger.info("Redis translation cache connected.")
         except Exception as exc:
             logger.warning(
-                "Redis unavailable; using in-memory translation cache: %s",
+                "Redis unavailable; using bounded in-memory translation cache: %s",
                 exc,
             )
             self._client = None
@@ -97,19 +103,35 @@ class TranslationCacheService:
         self._client = None
         self._enabled = False
 
+    def clear_memory_cache(self) -> None:
+        with self._lock:
+            self._memory_cache.clear()
+            self._hits = 0
+            self._misses = 0
+
+    def stats(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "redis_enabled": self.is_enabled,
+                "memory_entries": len(self._memory_cache),
+                "hits": self._hits,
+                "misses": self._misses,
+            }
+
     def _get_memory(self, cache_key: str) -> dict[str, Any] | None:
-        entry = self._memory_cache.get(cache_key)
+        now = time.monotonic()
+        with self._lock:
+            entry = self._memory_cache.get(cache_key)
+            if entry is None:
+                return None
 
-        if entry is None:
-            return None
+            expires_at, payload = entry
+            if now >= expires_at:
+                self._memory_cache.pop(cache_key, None)
+                return None
 
-        expires_at, payload = entry
-
-        if time.monotonic() >= expires_at:
-            self._memory_cache.pop(cache_key, None)
-            return None
-
-        return payload
+            self._memory_cache.move_to_end(cache_key)
+            return payload
 
     def _set_memory(
         self,
@@ -117,28 +139,31 @@ class TranslationCacheService:
         payload: dict[str, Any],
         ttl_seconds: int,
     ) -> None:
+        max_entries = max(
+            50, int(get_settings().TRANSLATION_MEMORY_CACHE_MAX_ENTRIES or 1000)
+        )
         now = time.monotonic()
 
-        # Remove expired entries before adding a new one.
-        expired_keys = [
-            key
-            for key, (expires_at, _) in self._memory_cache.items()
-            if now >= expires_at
-        ]
+        with self._lock:
+            expired_keys = [
+                key
+                for key, (expires_at, _) in self._memory_cache.items()
+                if now >= expires_at
+            ]
+            for key in expired_keys:
+                self._memory_cache.pop(key, None)
 
-        for key in expired_keys:
-            self._memory_cache.pop(key, None)
+            if cache_key in self._memory_cache:
+                self._memory_cache.move_to_end(cache_key)
+            self._memory_cache[cache_key] = (now + ttl_seconds, payload)
 
-        self._memory_cache[cache_key] = (
-            now + ttl_seconds,
-            payload,
-        )
+            while len(self._memory_cache) > max_entries:
+                self._memory_cache.popitem(last=False)
 
     async def get_translation(self, cache_key: str) -> dict[str, Any] | None:
         if self.is_enabled:
             try:
                 raw = await self._client.get(cache_key)
-
                 if raw:
                     parsed = json.loads(raw)
                     if isinstance(parsed, dict) and parsed.get("translated_text"):
@@ -147,12 +172,19 @@ class TranslationCacheService:
                             parsed,
                             get_settings().TRANSLATION_CACHE_TTL_SECONDS,
                         )
+                        with self._lock:
+                            self._hits += 1
                         return parsed
-
             except Exception as exc:
                 logger.debug("Redis cache read skipped: %s", exc)
 
-        return self._get_memory(cache_key)
+        hit = self._get_memory(cache_key)
+        with self._lock:
+            if hit is not None:
+                self._hits += 1
+            else:
+                self._misses += 1
+        return hit
 
     async def set_translation(
         self,
@@ -163,10 +195,8 @@ class TranslationCacheService:
         if not payload.get("translated_text") or ttl_seconds <= 0:
             return False
 
-        # Always write to local memory.
         self._set_memory(cache_key, payload, ttl_seconds)
 
-        # Also write to Redis when available.
         if self.is_enabled:
             try:
                 serialized = json.dumps(payload, ensure_ascii=False)

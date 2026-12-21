@@ -30,7 +30,7 @@ from app.services.evaluation_metrics import (
     is_valid_mp3_bytes,
 )
 from app.services.language_service import (
-    detect_script_language,
+    detect_language_with_meta,
     list_languages,
     resolve_language,
 )
@@ -174,9 +174,11 @@ def _persist_run_and_results_sync(
 
 
 def _translation_model_version(settings: Settings) -> tuple[str, str]:
-    provider_key = (settings.TRANSLATION_PROVIDER or "mymemory").strip().lower()
+    provider_key = (settings.TRANSLATION_PROVIDER or "argos").strip().lower()
     if provider_key == "openai":
         return provider_key, settings.OPENAI_MODEL or "gpt-4o-mini"
+    if provider_key == "argos":
+        return provider_key, "argos-v1"
     return provider_key, "v1"
 
 
@@ -440,7 +442,9 @@ async def run_language_detection_evaluation(
     results_data: list[dict[str, Any]] = []
     for case in cases:
         started = time.perf_counter()
-        detected = detect_script_language(case.input_text)
+        detected, confidence, method, is_reliable = detect_language_with_meta(
+            case.input_text
+        )
         latency_ms = round((time.perf_counter() - started) * 1000, 4)
         is_correct = detected.name.lower() == case.expected_language.lower()
 
@@ -453,15 +457,17 @@ async def run_language_detection_evaluation(
                 "reference_text": case.expected_language,
                 "predicted_text": detected.name,
                 "is_correct": is_correct,
-                "confidence_score": None,  # Deterministic Unicode-range rule has no calibrated probability
+                "confidence_score": confidence,
                 "latency_ms": latency_ms,
                 "provider_latency_ms": latency_ms,
-                "provider": "unicode_script_detector",
-                "model_version": "detect_script_language_v1",
+                "provider": "hybrid_script_and_langdetect",
+                "model_version": "detect_language_with_meta_v2",
                 "status": "passed" if is_correct else "failed",
                 "metadata": {
                     "case_id": case.case_id,
                     "is_code_switched": case.is_code_switched,
+                    "method": method,
+                    "is_reliable": is_reliable,
                     "notes": case.notes,
                 },
             }
@@ -474,7 +480,7 @@ async def run_language_detection_evaluation(
         "correct_cases": correct_count,
         "incorrect_cases": len(results_data) - correct_count,
         "accuracy_pct": round((correct_count / len(results_data)) * 100, 2),
-        "confidence_supported": False,
+        "confidence_supported": True,
         "latency": compute_latency_stats(latencies),
     }
 
@@ -483,8 +489,8 @@ async def run_language_detection_evaluation(
         db,
         user_id=user_id,
         suite_type="language_detection",
-        provider="unicode_script_detector",
-        model_version="detect_script_language_v1",
+        provider="hybrid_script_and_langdetect",
+        model_version="detect_language_with_meta_v2",
         run_status="completed",
         config={"max_cases": max_cases, "include_code_switched": include_code_switched},
         summary=summary,

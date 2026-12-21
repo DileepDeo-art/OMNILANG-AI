@@ -1,18 +1,12 @@
 
 from functools import lru_cache
-import os
 from pathlib import Path
 from typing import List
 
-from dotenv import dotenv_values
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
 ENV_FILE = BACKEND_DIR / ".env"
-
-for _env_key, _env_val in dotenv_values(ENV_FILE).items():
-    if _env_val:
-        os.environ.setdefault(_env_key, _env_val)
 
 
 class Settings(BaseSettings):
@@ -29,14 +23,22 @@ class Settings(BaseSettings):
 
     CORS_ORIGINS: str = (
         "http://localhost:5173,http://127.0.0.1:5173,"
-        "http://localhost:4173,http://127.0.0.1:4173"
+        "http://localhost:4173,http://127.0.0.1:4173,"
+        "https://omnilang-ai.vercel.app"
     )
 
-    TRANSLATION_PROVIDER: str = "mymemory"
+    TRANSLATION_PROVIDER: str = "argos"
     TRANSLATION_TIMEOUT_SECONDS: int = 20
+    MAX_TRANSLATION_CHARS: int = 25000
+
+    # Argos Translate (Local Open-Source Neural Translation)
+    ARGOS_PACKAGES_DIR: str = ""
+    ARGOS_MAX_LOADED_MODELS: int = 3
+    ARGOS_INSTALL_PAIRS: str = "en-hi,hi-en,en-ja,ja-en,en-fr,fr-en,en-de,de-en,en-es,es-en,en-zh,zh-en"
 
     REDIS_URL: str = ""
     TRANSLATION_CACHE_TTL_SECONDS: int = 3600
+    TRANSLATION_MEMORY_CACHE_MAX_ENTRIES: int = 1000
     REDIS_SOCKET_TIMEOUT_SECONDS: float = 0.5
 
     HTTP_MAX_CONNECTIONS: int = 100
@@ -54,15 +56,13 @@ class Settings(BaseSettings):
     LIBRETRANSLATE_URL: str = ""
     LIBRETRANSLATE_API_KEY: str = ""
 
-    MYMEMORY_EMAIL: str = ""
-
     OCR_PROVIDER: str = "auto"
     TESSERACT_CMD: str = ""
     OCR_SPACE_API_KEY: str = ""
     MAX_UPLOAD_SIZE_MB: int = 10
 
     # Voice Translation (STT & TTS)
-    STT_PROVIDER: str = "openai"
+    STT_PROVIDER: str = "faster_whisper"
     STT_API_KEY: str = ""
     STT_BASE_URL: str = ""
     STT_MODEL: str = "whisper-1"

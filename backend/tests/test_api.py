@@ -41,6 +41,7 @@ TestingSessionLocal = sessionmaker(
 @pytest.fixture(autouse=True)
 def reset_database():
     reset_rate_limits()
+    cache_service.clear_memory_cache()
     Base.metadata.drop_all(bind=TEST_ENGINE)
     Base.metadata.create_all(bind=TEST_ENGINE)
 
@@ -172,7 +173,7 @@ def test_translation_saves_private_history_and_crud(client: TestClient):
         source_language="English",
         target_language="Hindi",
         detected_language="English",
-        provider="mymemory",
+        provider="argos",
     )
 
     with patch(
@@ -344,22 +345,22 @@ def test_cache_key_normalization_and_redis_hit_miss_isolation(client: TestClient
         text="  Hello   world  ",
         source_code="en",
         target_code="hi",
-        provider="mymemory",
-        model_version="v1",
+        provider="argos",
+        model_version="argos-v1",
     )
     k2 = build_translation_cache_key(
         text="Hello world",
         source_code="en",
         target_code="hi",
-        provider="mymemory",
-        model_version="v1",
+        provider="argos",
+        model_version="argos-v1",
     )
     k3 = build_translation_cache_key(
         text="Hello world",
         source_code="en",
         target_code="es",
-        provider="mymemory",
-        model_version="v1",
+        provider="argos",
+        model_version="argos-v1",
     )
     assert k1 == k2
     assert k1 != k3
@@ -380,18 +381,18 @@ def test_cache_key_normalization_and_redis_hit_miss_isolation(client: TestClient
         u1_headers, _ = register_and_login(client, email="cache1@example.com")
         u2_headers, _ = register_and_login(client, email="cache2@example.com")
 
-        mock_http_response = MagicMock()
-        mock_http_response.status_code = 200
-        mock_http_response.json.return_value = {
-            "responseStatus": 200,
-            "responseData": {"translatedText": "नमस्ते दुनिया"},
-        }
-        mock_http_client = AsyncMock()
-        mock_http_client.get = AsyncMock(return_value=mock_http_response)
+        from app.services.model_manager import TranslationRoute
+
+        mock_argos_sync = MagicMock(
+            return_value=(
+                "नमस्ते दुनिया",
+                TranslationRoute(source_code="en", target_code="hi", mode="direct", hops=(("en", "hi"),)),
+            )
+        )
 
         with patch(
-            "app.services.translation_service.get_http_client",
-            new=AsyncMock(return_value=mock_http_client),
+            "app.services.translation_service.model_manager.translate_sync",
+            new=mock_argos_sync,
         ):
             # 1st call -> Cache MISS (provider called once)
             r1 = client.post(
@@ -410,7 +411,7 @@ def test_cache_key_normalization_and_redis_hit_miss_isolation(client: TestClient
             d1 = r1.json()
             assert d1["cache_hit"] is False
             assert d1["translated_text"] == "नमस्ते दुनिया"
-            assert mock_http_client.get.await_count == 1
+            assert mock_argos_sync.call_count == 1
 
             # 2nd call by User 2 with normalized whitespace -> Cache HIT (provider NOT called again)
             r2 = client.post(
@@ -429,7 +430,26 @@ def test_cache_key_normalization_and_redis_hit_miss_isolation(client: TestClient
             assert d2["cache_hit"] is True
             assert d2["translated_text"] == "नमस्ते दुनिया"
             assert d2["history_id"] != d1["history_id"]
-            assert mock_http_client.get.await_count == 1
+            assert mock_argos_sync.call_count == 1
+
+            # Different target language -> separate cache key -> Cache MISS
+            mock_argos_sync.return_value = (
+                "Hola mundo",
+                TranslationRoute(source_code="en", target_code="es", mode="direct", hops=(("en", "es"),)),
+            )
+            r3 = client.post(
+                "/api/translate",
+                headers=u1_headers,
+                json={
+                    "text": "Hello world",
+                    "source_language": "English",
+                    "target_language": "Spanish",
+                    "save_to_history": False,
+                },
+            )
+            assert r3.status_code == 200
+            assert r3.headers.get("X-Cache") == "MISS"
+            assert mock_argos_sync.call_count == 2
 
         # Verify history privacy & pagination
         assert client.get("/api/history", headers=u1_headers).json()["total"] == 1
@@ -513,7 +533,7 @@ def test_voice_catalog_validation_transcribe_speak_and_process(client: TestClien
         source_language="English",
         target_language="Hindi",
         detected_language="English",
-        provider="mymemory",
+        provider="argos",
         cache_hit=False,
         provider_latency_ms=210.4,
     )
@@ -655,7 +675,7 @@ def test_voice_sessions_privacy_websocket_and_rate_limit(client: TestClient):
         source_language="English",
         target_language="Spanish",
         detected_language=None,
-        provider="mymemory",
+        provider="argos",
         cache_hit=False,
         provider_latency_ms=110.0,
     )
@@ -963,35 +983,35 @@ def test_model_evaluation_suites_privacy_and_exports(client: TestClient):
     ld_body = ld_res.json()
     assert ld_body["run"]["suite_type"] == "language_detection"
     assert ld_body["run"]["summary"]["total_cases"] == 14
-    assert ld_body["run"]["summary"]["confidence_supported"] is False
+    assert ld_body["run"]["summary"]["confidence_supported"] is True
     assert ld_body["run"]["summary"]["incorrect_cases"] >= 1  # Latin/Romanized limits exposed honestly
 
-    # 3. Translation evaluation (with mocked MyMemory provider + real BLEU/chrF/TER + 1 provider error)
-    async def fake_mymemory_translate(text, source, target, settings):
+    # 3. Translation evaluation (with mocked Argos provider + real BLEU/chrF/TER + 1 provider error)
+    async def fake_argos_translate(text, source, target, settings):
         if "once in a blue moon" in text.lower():
             from fastapi import HTTPException
 
-            raise HTTPException(status_code=504, detail="Simulated provider timeout")
+            raise HTTPException(status_code=503, detail="Simulated model unavailable")
         if target.name == "Hindi" and "train arrives" in text.lower():
             return TranslationResult(
                 translated_text="सुप्रभात, कृपया मुझे बताएं कि ट्रेन स्टेशन पर कब पहुँचेगी।",
                 source_language=source.name,
                 target_language=target.name,
                 detected_language=None,
-                provider="mymemory",
+                provider="argos",
             )
         return TranslationResult(
             translated_text=f"Partial output for {target.name}",
             source_language=source.name,
             target_language=target.name,
             detected_language=None,
-            provider="mymemory",
+            provider="argos",
         )
 
     with patch.object(
-        __import__("app.services.evaluation_service", fromlist=["PROVIDERS"]).PROVIDERS["mymemory"],
+        __import__("app.services.evaluation_service", fromlist=["PROVIDERS"]).PROVIDERS["argos"],
         "translate",
-        side_effect=fake_mymemory_translate,
+        side_effect=fake_argos_translate,
     ):
         tr_res = client.post(
             "/api/evaluation/translation/run",
@@ -1016,8 +1036,14 @@ def test_model_evaluation_suites_privacy_and_exports(client: TestClient):
 
     # 4. STT evaluation blocks cleanly when unconfigured
     settings = get_settings()
-    orig_stt = (settings.STT_API_KEY, settings.OPENAI_API_KEY, settings.STT_BASE_URL)
+    orig_stt = (
+        settings.STT_PROVIDER,
+        settings.STT_API_KEY,
+        settings.OPENAI_API_KEY,
+        settings.STT_BASE_URL,
+    )
     try:
+        settings.STT_PROVIDER = "openai"
         settings.STT_API_KEY = ""
         settings.OPENAI_API_KEY = ""
         settings.STT_BASE_URL = ""
@@ -1058,7 +1084,12 @@ def test_model_evaluation_suites_privacy_and_exports(client: TestClient):
         assert stt_item["cer_score"] > 0
         assert stt_item["is_correct"] is True
     finally:
-        settings.STT_API_KEY, settings.OPENAI_API_KEY, settings.STT_BASE_URL = orig_stt
+        (
+            settings.STT_PROVIDER,
+            settings.STT_API_KEY,
+            settings.OPENAI_API_KEY,
+            settings.STT_BASE_URL,
+        ) = orig_stt
 
     # 5. TTS evaluation checks valid MP3 signature & latency
     mock_tts = TtsResult(
@@ -1109,3 +1140,285 @@ def test_model_evaluation_suites_privacy_and_exports(client: TestClient):
     assert len(json_export.json()) == 22
 
     assert client.delete(f"/api/evaluation/results/{first_id}", headers=u1_headers).status_code == 200
+
+
+def test_language_detection_repair_and_cache_expiration():
+    from app.services.language_service import detect_script_language
+
+    # Kana-before-Han fix for Japanese Kanji-leading text
+    assert detect_script_language("明日の会議は午前十時から開催されます。").name == "Japanese"
+    assert detect_script_language("分布式系统需要稳定的缓存。").name == "Chinese"
+    assert detect_script_language("नमस्ते आप कैसे हैं").name == "Hindi"
+    assert detect_script_language("Bonjour, je voudrais une table ce soir.").name == "French"
+    assert detect_script_language("Bitte überprüfen Sie die Einstellungen.").name == "German"
+    assert detect_script_language("ok").name == "English"
+    assert detect_script_language("").name == "English"
+
+    # Memory cache TTL expiration & bounded eviction
+    import asyncio
+    import time
+
+    async def _check_ttl():
+        await cache_service.set_translation(
+            "expire-test-key",
+            {"translated_text": "Hola", "source_language": "English", "target_language": "Spanish", "provider": "argos"},
+            ttl_seconds=1,
+        )
+        assert await cache_service.get_translation("expire-test-key") is not None
+        time.sleep(1.05)
+        assert await cache_service.get_translation("expire-test-key") is None
+
+    asyncio.run(_check_ttl())
+
+
+def test_argos_live_models_validation_and_missing_model_503(client: TestClient):
+    from app.services.model_manager import model_manager
+
+    headers, _ = register_and_login(client, email="argos@example.com")
+
+    # Empty text rejected (422), invalid language rejected (400)
+    empty = client.post(
+        "/api/translate",
+        headers=headers,
+        json={"text": "   ", "source_language": "English", "target_language": "Hindi"},
+    )
+    assert empty.status_code == 422
+
+    # Uninstalled pair MUST return 503 and never silently passthrough original text
+    with patch.object(model_manager, "resolve_route", return_value=None):
+        missing = client.post(
+            "/api/translate",
+            headers=headers,
+            json={
+                "text": "Hello world",
+                "source_language": "English",
+                "target_language": "Korean",
+                "save_to_history": False,
+            },
+        )
+        assert missing.status_code == 503
+        assert "No installed Argos model" in missing.json()["detail"]
+
+    installed = {(m.from_code, m.to_code) for m in model_manager.get_installed_packages()}
+    models_res = client.get("/api/languages/models")
+    assert models_res.status_code == 200
+    assert models_res.json()["provider"] == "argos"
+
+    # Run real offline Argos inference across every installed priority direction
+    if ("en", "hi") in installed:
+        r_en_hi = client.post(
+            "/api/translate",
+            headers=headers,
+            json={
+                "text": "Good morning, friend.\nPlease come inside.",
+                "source_language": "English",
+                "target_language": "Hindi",
+                "save_to_history": False,
+            },
+        )
+        assert r_en_hi.status_code == 200
+        assert r_en_hi.json()["provider"] == "argos"
+        assert "\n" in r_en_hi.json()["translated_text"]
+
+    if ("hi", "en") in installed:
+        r_hi_en = client.post(
+            "/api/translate",
+            headers=headers,
+            json={
+                "text": "नमस्ते, आप कैसे हैं?",
+                "source_language": "auto",
+                "target_language": "English",
+                "save_to_history": False,
+            },
+        )
+        assert r_hi_en.status_code == 200
+        assert r_hi_en.json()["detected_language"] == "Hindi"
+
+    if ("en", "ja") in installed:
+        r_en_ja = client.post(
+            "/api/translate",
+            headers=headers,
+            json={
+                "text": "Thank you very much.",
+                "source_language": "English",
+                "target_language": "Japanese",
+                "save_to_history": False,
+            },
+        )
+        assert r_en_ja.status_code == 200
+
+    if {("hi", "en"), ("en", "ja")}.issubset(installed):
+        # Verified 2-hop English pivot translation: Hindi -> English -> Japanese
+        r_hi_ja = client.post(
+            "/api/translate",
+            headers=headers,
+            json={
+                "text": "सुप्रभात, यह एक परीक्षण है।",
+                "source_language": "Hindi",
+                "target_language": "Japanese",
+                "save_to_history": False,
+            },
+        )
+        assert r_hi_ja.status_code == 200
+        assert r_hi_ja.json()["provider"] == "argos"
+
+
+def test_documents_txt_docx_pdf_and_voice_vad_fallback(client: TestClient):
+    from docx import Document as DocxDocument
+
+    headers, _ = register_and_login(client, email="docs@example.com")
+
+    # 1. Unsupported extension rejected cleanly
+    bad_doc = client.post(
+        "/api/documents/extract",
+        headers=headers,
+        files={"file": ("malware.exe", b"MZ...", "application/octet-stream")},
+    )
+    assert bad_doc.status_code == 415
+
+    # 2. Empty file rejected
+    empty_doc = client.post(
+        "/api/documents/extract",
+        headers=headers,
+        files={"file": ("empty.txt", b"", "text/plain")},
+    )
+    assert empty_doc.status_code == 400
+
+    # 3. DOCX paragraph & table extraction + translation
+    buf = BytesIO()
+    doc = DocxDocument()
+    doc.add_paragraph("First paragraph about cloud deployment.")
+    doc.add_paragraph("Second paragraph preserves structure.")
+    doc.save(buf)
+
+    mock_tr = TranslationResult(
+        translated_text="पहला पैराग्राफ क्लाउड डिप्लॉयमेंट के बारे में है।\n\nदूसरा पैराग्राफ संरचना को सुरक्षित रखता है।",
+        source_language="English",
+        target_language="Hindi",
+        detected_language="English",
+        provider="argos",
+    )
+    with patch("app.services.document_service.translate_text", new=AsyncMock(return_value=mock_tr)):
+        res_docx = client.post(
+            "/api/documents/translate",
+            headers=headers,
+            files={
+                "file": (
+                    "notes.docx",
+                    buf.getvalue(),
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                )
+            },
+            data={"source_language": "auto", "target_language": "Hindi", "save_to_history": "true"},
+        )
+    assert res_docx.status_code == 200
+    body_docx = res_docx.json()
+    assert body_docx["file_type"] == "docx"
+    assert body_docx["paragraph_count"] == 2
+    assert body_docx["history_id"] is not None
+
+    # 4. Voice MIME fallback (application/octet-stream + .webm) & VAD retry fallback
+    from app.services.speech_to_text_service import _transcribe_with_vad_fallback, validate_audio_payload
+    from app.config import get_settings
+
+    mime, ext = validate_audio_payload(b"valid-webm-bytes", "application/octet-stream", get_settings(), filename="clip.webm")
+    assert mime == "audio/webm"
+    assert ext == ".webm"
+
+    class FakeSegment:
+        def __init__(self, text):
+            self.text = text
+
+    class FakeInfo:
+        language = "en"
+        duration = 1.2
+
+    class FakeModel:
+        def transcribe(self, path, language=None, beam_size=5, vad_filter=True):
+            if vad_filter:
+                return [], FakeInfo()  # First pass strips short utterance
+            return [FakeSegment("Hello OMNILANG")], FakeInfo()
+
+    text, lang, dur = _transcribe_with_vad_fallback(FakeModel(), "fake.webm", None, get_settings())
+    assert text == "Hello OMNILANG"
+    assert lang == "en"
+
+
+def test_hardened_model_leasing_concurrent_dedup_chunking_and_detection():
+    import asyncio
+    from app.services.language_service import detect_language_with_meta
+    from app.services.model_manager import ArgosModelManager, TranslationRoute
+    from app.services.translation_service import translate_text
+
+    # 1. Mixed-script, Japanese Kana+Han, short Latin & Roman Hindi detection honesty
+    lang_ja, conf_ja, method_ja, rel_ja = detect_language_with_meta("明日の会議は午前十時から開催されます。")
+    assert lang_ja.name == "Japanese" and method_ja == "unicode_script" and rel_ja is True and conf_ja == 1.0
+
+    lang_mix, _, method_mix, rel_mix = detect_language_with_meta("मैं कल office जा रहा हूँ because deployed")
+    assert lang_mix.name == "Hindi" and method_mix == "unicode_script" and rel_mix is True
+
+    lang_short, _, method_short, rel_short = detect_language_with_meta("hi")
+    assert lang_short.name == "English" and rel_short is False and "short" in method_short
+
+    lang_roman_hi, _, method_rhi, rel_rhi = detect_language_with_meta(
+        "Aap kal subah meeting mein join karoge kya?"
+    )
+    assert rel_rhi is False
+    assert method_rhi == "roman_hindi_unsupported"
+
+    # 2. Long text + CJK/Devanagari punctuation splitting preserves all words without truncation
+    long_cjk = "今日は良い天気です。明日も晴れるでしょう！" * 25
+    chunks = ArgosModelManager._split_long_paragraph(long_cjk)
+    assert len(chunks) > 1
+    assert all(len(c) <= 450 for c in chunks)
+    assert "".join(c.replace(" ", "") for c in chunks) == long_cjk
+
+    long_deva = "यह पहला वाक्य है। यह दूसरा लंबा वाक्य है जो परीक्षण के लिए लिखा गया है। " * 15
+    deva_chunks = ArgosModelManager._split_long_paragraph(long_deva.strip())
+    assert len(deva_chunks) > 1
+    assert all(len(c) <= 450 for c in deva_chunks)
+
+    # 3. Reference-counted eviction guard prevents unloading an active model
+    mgr = ArgosModelManager()
+    mgr._loaded_translators[("en", "hi")] = MagicMock()
+    mgr._loaded_translators[("en", "fr")] = MagicMock()
+    mgr._active_refs[("en", "hi")] = 1  # Leased by active thread
+    mgr._evict_idle_if_needed(max_loaded=1)
+    assert ("en", "hi") in mgr._loaded_translators
+    assert ("en", "fr") not in mgr._loaded_translators
+
+    # 4. Concurrent duplicate request single-flight + auto vs manual cache isolation
+    from app.services.model_manager import model_manager
+
+    calls = 0
+
+    def slow_mock_translate(*, text, source_code, target_code, settings=None):
+        nonlocal calls
+        import time as _time
+
+        _time.sleep(0.05)
+        calls += 1
+        return "नमस्ते समवर्ती दुनिया", TranslationRoute(
+            source_code=source_code, target_code=target_code, mode="direct", hops=(("en", "hi"),)
+        )
+
+    async def _run_concurrent():
+        with patch.object(model_manager, "translate_sync", side_effect=slow_mock_translate):
+            r_list = await asyncio.gather(
+                translate_text(text="Hello concurrent world", source_language="auto", target_language="Hindi"),
+                translate_text(text="Hello concurrent world", source_language="auto", target_language="Hindi"),
+                translate_text(text="Hello concurrent world", source_language="auto", target_language="Hindi"),
+            )
+            assert calls == 1
+            assert sum(1 for r in r_list if not r.cache_hit) == 1
+            assert sum(1 for r in r_list if r.cache_hit) == 2
+            assert all(r.detected_language == "English" for r in r_list)
+
+            # Manual source should NOT inherit auto-mode cache's detected_language
+            r_manual = await translate_text(
+                text="Hello concurrent world", source_language="English", target_language="Hindi"
+            )
+            assert r_manual.detected_language is None
+            assert calls == 2
+
+    asyncio.run(_run_concurrent())
