@@ -18,8 +18,6 @@ services:
         value: "false"
       - key: TRANSLATION_PROVIDER
         value: argos
-      - key: ARGOS_PACKAGES_DIR
-        value: .argos_models
       - key: ARGOS_CHUNK_TYPE
         value: ARGOSTRANSLATE
       - key: ARGOS_MAX_LOADED_MODELS
@@ -38,5 +36,3 @@ services:
         value: auto
       - key: CORS_ORIGINS
         value: https://omnilang-ai.vercel.app
-      - key: ARGOS_PACKAGES_DIR
-        value: .argos_models
